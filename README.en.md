@@ -64,12 +64,52 @@ See the [official OpenAI MCP documentation](https://learn.chatgpt.com/docs/exten
 ## CLI
 
 ```text
-chatgpt-web-mcp serve    Start the stdio MCP server (default)
-chatgpt-web-mcp login    Open the dedicated browser for manual login
-chatgpt-web-mcp status   Inspect local browser state
-chatgpt-web-mcp doctor   Check Node.js, browser detection, and local paths
-chatgpt-web-mcp help     Show command help
+chatgpt-web-mcp serve                        Start the stdio MCP server (default)
+chatgpt-web-mcp login [--cookies <file>]     Open the dedicated browser for manual login, or import cookies
+chatgpt-web-mcp status                       Inspect local browser state
+chatgpt-web-mcp doctor                       Check Node.js, browser detection, and local paths
+chatgpt-web-mcp models [--json]              List models available on the account
+chatgpt-web-mcp export [--out <file>]        Export the current conversation as Markdown
+chatgpt-web-mcp ask "<prompt>" [options]     One-shot prompt (@file, --file, --model, --tier, --json, ...)
+chatgpt-web-mcp chat                         Interactive REPL (/help for commands)
+chatgpt-web-mcp gateway [start|stop|status|key|logs]   Local multi-protocol HTTP gateway
+chatgpt-web-mcp mcp-http [start|stop|status|token|revoke|rotate|info]   Hardened remote MCP
+chatgpt-web-mcp connect [codex|claude|opencode|gemini|guide] [--write]  Client config snippets
+chatgpt-web-mcp help                         Show command help
 ```
+
+## v1.0.0 fusion upgrade (inspired by agx)
+
+The same ChatGPT web session can now also act as a model endpoint for any OpenAI / Anthropic / Gemini compatible client.
+
+- **Local HTTP gateway** (`chatgpt-web-mcp gateway start`, default `http://127.0.0.1:18080`):
+  `POST /v1/chat/completions` (SSE streaming), `POST /v1/responses` (Codex CLI),
+  `POST /v1/messages` and `/v1/messages/count_tokens` (Anthropic / Claude Code),
+  `POST /v1beta/models/{model}:generateContent` and `:streamGenerateContent?alt=sse` (Gemini), `GET /v1/models`, `GET /health`.
+  Bearer API key in `~/.chatgpt-web-mcp/gateway-config.json` (auto-generated, 0600); `chatgpt-web-mcp gateway key --rotate` to rotate.
+  Model ids: `chatgpt-auto` or `chatgpt-<slug>` from the live `GET /v1/models` list. Client-side tools are supported via a deterministic
+  `<cwm_call_NONCE>` text envelope converted into `tool_calls` / `tool_use` / `functionCall`; images and files are uploaded as temporary attachments.
+  The gateway serializes every turn through the same cross-process browser lock and rate-limit circuit breaker as the MCP tools.
+- **Hardened remote MCP over Streamable HTTP** (`chatgpt-web-mcp mcp-http start`, default `127.0.0.1:18088`):
+  stealth `/<pathSecret>/mcp` path (everything else is an empty 404), master key or HMAC-SHA256 TTL tokens
+  (`cwm1.<payload>.<sig>`, full/readonly scopes), Fail2Ban after 5 failures in 5 min, Host/Origin guards,
+  hot-reload of revocations/rotations, and idle auto-shutdown (default 60 min).
+  Issue tokens with `chatgpt-web-mcp mcp-http token --ttl 30m [--scope readonly]`.
+- **CLI extras**: `ask` one-shot (with `@file` expansion and `--json`), `chat` interactive REPL,
+  `login --cookies <file>` (Cookie header / cURL / JSON / Netscape cookies.txt), `models`, `export`,
+  `connect codex|claude|opencode|gemini [--write]`.
+- **New MCP tool**: `chatgpt_export_markdown`. stdio and HTTP transports share one tool surface (`src/server.js`).
+- New modules: `src/tool-protocol.js`, `src/prompt-compiler.js`, `src/gateway.js`, `src/mcp-http.js`,
+  `src/cookie-import.js`, `src/cli-chat.js`; tests in `test/fusion.test.js` and `test/gateway.test.js`.
+- No new npm dependencies were added.
+
+### 2026 ChatGPT layout adaptation
+
+- **Merged model picker** (`[data-model-picker-view]`): the single Radix menu with a simple view (model/effort header + power slider) and an advanced view (`[role=menuitemradio]` model list) is supported by all model/thinking/tier helpers; both the implicit 5-stop 默认 ladder and each explicit model's 4-stop ladder (…/极高) are enumerated by keyboard and restored afterwards.
+- **Message DOM**: assistant answers are read from `[data-markdown-text-style='assistant-message']`, user turns from `[data-user-message-bubble='true']`; completion combines "no visible stop button", "no `[data-talvt-turn-state='in_progress']`" and 2 s of stable text.
+- **Hidden previous conversation**: the 2026 layout keeps the previous chat rendered but hidden after switching chats, so every count, blank-page check and observer only considers visible nodes; a restored draft on a blank `/` new chat is cleared before the next automated prompt.
+- **Web search**: the `+` capability menu is scoped to the composer `<form>`, its rows are plain `<button>` elements, and the enabled chip is `button[aria-label='移除 网页搜索']`.
+- **Send fallback**: if the user turn is not rendered within a few seconds while the prompt is still in the composer and nothing is generating, the send is retried once with a real pointer click.
 
 ## Configurable routing policy
 

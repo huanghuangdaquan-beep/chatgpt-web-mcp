@@ -2,10 +2,11 @@
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { fileURLToPath } from "node:url";
 
 const transport = new StdioClientTransport({
   command: process.execPath,
-  args: [new URL("../src/index.js", import.meta.url).pathname],
+  args: [fileURLToPath(new URL("../src/index.js", import.meta.url))],
   stderr: "pipe",
 });
 

@@ -957,6 +957,8 @@ export class ChatGPTBrowser {
   #requestSignal = null;
   #networkLoggingPages = new WeakSet();
   #apiHeaders = {};
+  #streamListener = null;
+  #streamExposedPages = new WeakSet();
 
   async captureConversationModelSlug(operation) {
     const page = await this.page();
@@ -1496,7 +1498,10 @@ export class ChatGPTBrowser {
   async firstVisible(selectors, { timeout = 1_000 } = {}) {
     const page = await this.page();
     for (const selector of selectors) {
-      const locator = page.locator(selector).first();
+      // The 2026 layout can keep a hidden copy of the previous conversation
+      // (including its composer/buttons) in the DOM; only consider visible
+      // matches so the active chat's controls win.
+      const locator = page.locator(selector).filter({ visible: true }).first();
       try {
         if (await locator.isVisible({ timeout })) return locator;
       } catch {
@@ -1907,14 +1912,28 @@ export class ChatGPTBrowser {
           await this.domClick(newChat, "new-chat-click");
           await page
             .waitForFunction(
-              ({ userSelectors, assistantSelectors }) =>
-                location.pathname === "/" &&
-                document.querySelectorAll(userSelectors).length === 0 &&
-                [...document.querySelectorAll(assistantSelectors)].filter(
-                  (element) => !/^\s*(?:thinking|思考)(?:\s*(?:[.…:：]|$))/iu.test(
-                    element.innerText || element.textContent || "",
-                  ),
-                ).length === 0,
+              ({ userSelectors, assistantSelectors }) => {
+                // The 2026 layout keeps the previous conversation rendered
+                // (but hidden) after switching to a blank new chat, so only
+                // visible message nodes count as part of the current chat.
+                const shown = (element) => {
+                  const rect = element.getBoundingClientRect();
+                  return rect.width > 0 && rect.height > 0;
+                };
+                const assistants = [...document.querySelectorAll(assistantSelectors)]
+                  .filter(shown)
+                  .filter(
+                    (element) =>
+                      !/^\s*(?:thinking|思考)(?:\s*(?:[.…:：]|$))/iu.test(
+                        element.innerText || element.textContent || "",
+                      ),
+                  );
+                return (
+                  location.pathname === "/" &&
+                  [...document.querySelectorAll(userSelectors)].filter(shown).length === 0 &&
+                  assistants.length === 0
+                );
+              },
               {
                 userSelectors: SELECTORS.userMessages.join(", "),
                 assistantSelectors: SELECTORS.assistantMessages.join(", "),
@@ -1996,12 +2015,51 @@ export class ChatGPTBrowser {
     return { refreshed: true, beforeUrl, afterUrl: page.url(), startedAt, completedAt: Date.now() };
   }
 
+  /**
+   * 2026 ChatGPT keeps the text of the prompt that was sent from the blank
+   * "/" composer as a draft: returning to a new chat (via the sidebar or a
+   * reload) restores it into the composer.  On a brand-new blank chat that
+   * text is always a leftover of an earlier automated send, so clear it
+   * before the caller writes the next prompt (the draft guard otherwise
+   * rejects the write).  Never clear anything while any message is visible.
+   */
+  async clearStaleNewChatDraft() {
+    const composer = await this.composer();
+    if (!composer) return { cleared: false, reason: "no-composer" };
+    const existing = await this.composerText(composer);
+    if (!normalize(existing)) return { cleared: false, reason: "already-empty" };
+    const userCount = await this.userLocator().count();
+    const assistantCount = await this.assistantLocator().count();
+    const pathname = new URL((await this.page()).url()).pathname;
+    if (userCount || assistantCount || pathname !== "/") {
+      return { cleared: false, reason: "not-blank-root" };
+    }
+    await this.assertComposerWritable("clear-new-chat-draft", composer);
+    await this.siteAction("clear-new-chat-draft");
+    try {
+      await composer.fill("");
+    } catch {
+      const page = await this.page();
+      await composer.click();
+      await page.keyboard.press("Control+A");
+      await page.keyboard.press("Backspace");
+    }
+    const after = await this.composerText(composer).catch(() => "");
+    return {
+      cleared: !normalize(after),
+      previousCharacters: existing.length,
+      previousPreview: existing.slice(0, 120),
+    };
+  }
+
   async newChat(
     { temporary = false, model, mode, thinkingLevel, answerTier } = {},
     { includeStatus = true, refreshBeforeNewChat = REFRESH_BEFORE_NEW_CHAT } = {},
   ) {
     const refreshResult = refreshBeforeNewChat ? await this.refreshBeforeNewChat() : null;
     const root = await this.openRoot({ temporary });
+    const draftCleared = await this.clearStaleNewChatDraft().catch(() => null);
+    if (draftCleared?.cleared) root.staleDraftCleared = draftCleared;
     if (mode) await this.selectMode(mode);
     if (model) await this.selectModel(model);
     if (thinkingLevel) await this.selectThinkingLevel(thinkingLevel);
@@ -2236,7 +2294,7 @@ export class ChatGPTBrowser {
       const composerCenterY = composerBox.y + composerBox.height / 2;
       const distance = Math.abs(centerY - composerCenterY);
       if (distance > Math.max(90, composerBox.height * 2)) continue;
-      const answerTierBonus = /^(快速|标准|较高|高|极高|pro|fast|standard|high|very high)$/i.test(
+      const answerTierBonus = /^(快速|标准|较高|高|极高|即时|轻|轻度|中|超高|最高|较轻|轻量|pro|fast|standard|high|very high|instant|light|lightweight|medium|max)$/i.test(
         text,
       )
         ? -100
@@ -2284,7 +2342,13 @@ export class ChatGPTBrowser {
     const explicitPro = [values.text, values.ariaLabel, values.title].find((value) =>
       /(^|[\s._-])pro($|[\s._-])/i.test(value),
     );
-    return explicitPro ? "Pro" : parseAnswerTier(values.text || values.ariaLabel || values.title);
+    if (explicitPro) return "Pro";
+    const label = parseAnswerTier(values.text || values.ariaLabel || values.title);
+    if (!label) return null;
+    // The merged picker uses the pill as a placeholder ("选择推理强度" /
+    // "Select reasoning effort" / "选择模型") until a stop is chosen.
+    if (/^(选择|select\b|choose\b)/i.test(label)) return null;
+    return label;
   }
 
   async openAnswerTierControl() {
@@ -2344,6 +2408,23 @@ export class ChatGPTBrowser {
       };
     }
     const state = await this.answerTierSliderState(slider);
+    const modern = slider ? await this.modernPickerSnapshot() : null;
+    if (modern) {
+      const enumerated = await this.modernEnumerateTiers();
+      await this.closeAdvancedMenus();
+      const current = modern.effort || modern.headerEffort || displayed;
+      if (current) this.#answerTier = current;
+      return {
+        current,
+        model: modern.model || null,
+        now: modern.now,
+        min: modern.min,
+        max: modern.max,
+        type: "slider",
+        options: (enumerated?.tiers || []).map((tier) => tier.label),
+        tiers: enumerated?.tiers || [],
+      };
+    }
     await this.closeAdvancedMenus();
     if (state?.current) this.#answerTier = state.current;
     return { ...state, type: "slider" };
@@ -2352,7 +2433,7 @@ export class ChatGPTBrowser {
   async selectAnswerTier(answerTier) {
     const wanted = normalize(answerTier);
     const displayedBefore = await this.answerTierControlLabel();
-    if (normalize(displayedBefore) === wanted) {
+    if (normalize(displayedBefore) === wanted || this.modernTierPillMatches(displayedBefore, answerTier)) {
       this.#answerTier = displayedBefore;
       return {
         requested: answerTier,
@@ -2362,6 +2443,9 @@ export class ChatGPTBrowser {
       };
     }
     const { slider } = await this.openAnswerTierControl();
+    if (slider && (await this.modernPickerSnapshot())) {
+      return this.selectModernTier(answerTier, { displayedBefore, allowFallback: false });
+    }
     const menuSelection = slider
       ? null
       : await this.selectVisibleAnswerTierOption(answerTier);
@@ -2438,7 +2522,7 @@ export class ChatGPTBrowser {
 
   async selectExtremeTier(answerTier = DEFAULT_ANSWER_TIER) {
     const displayedBefore = await this.answerTierControlLabel();
-    if (normalize(displayedBefore) === normalize(answerTier)) {
+    if (normalize(displayedBefore) === normalize(answerTier) || this.modernTierPillMatches(displayedBefore, answerTier)) {
       this.#answerTier = answerTier;
       return {
         requested: answerTier,
@@ -2449,6 +2533,9 @@ export class ChatGPTBrowser {
     }
 
     const { slider } = await this.openAnswerTierControl();
+    if (slider && (await this.modernPickerSnapshot())) {
+      return this.selectModernTier(answerTier, { displayedBefore, allowFallback: true });
+    }
     const menuSelection = slider
       ? null
       : await this.selectVisibleAnswerTierOption(answerTier);
@@ -2611,6 +2698,397 @@ export class ChatGPTBrowser {
     };
   }
 
+  // --- Merged model picker (ChatGPT 2026 layout) ------------------------
+  // A single Radix menu marked with [data-model-picker-view] replaces the
+  // old "advanced settings" dialog:
+  //   simple view   -> header ("6.2 Sol 即时") + power slider. With the
+  //                    implicit "默认" choice the 5 stops span two models
+  //                    (即时/中/高 on 6.2 Sol, then 轻度/中 on 6.3 Astra).
+  //   advanced view -> radio list (默认 / GPT-6.3 Astra / GPT-6.2 Sol / ...).
+  //                    Picking an explicit model switches the slider to that
+  //                    model's own 4-stop ladder (…/中/高/极高).
+
+  async modernPickerRoot() {
+    const page = await this.page();
+    for (const selector of SELECTORS.modernPickerRoots) {
+      const locator = page.locator(selector).last();
+      if ((await locator.count()) && (await locator.isVisible().catch(() => false))) return locator;
+    }
+    return null;
+  }
+
+  async modernPickerSnapshot() {
+    const root = await this.modernPickerRoot();
+    if (!root) return null;
+    return root.evaluate((node) => {
+      const header = node.querySelector("[data-effort-header]");
+      const modelEl = header?.querySelector("[data-model-selection-label]");
+      const statusEl = [...node.querySelectorAll("[role='status']")].find((el) =>
+        /第\s*\d+\s*项|item\s+\d+\s+of/i.test(el.textContent || ""),
+      );
+      const slider = node.querySelector("[role='slider']");
+      const view = node.getAttribute("data-model-picker-view") || "";
+      const model = (modelEl?.innerText || modelEl?.textContent || "").replace(/\s+/g, " ").trim();
+      let headerText = (header?.innerText || header?.textContent || "").replace(/\s+/g, " ").trim();
+      let effort = headerText;
+      if (model && effort && effort.toLocaleLowerCase().startsWith(model.toLocaleLowerCase())) {
+        effort = effort.slice(model.length).trim();
+      }
+      effort = effort.replace(/\s*(?:用量更高|higher usage|usage limit.*)$/i, "").trim();
+      const statusText = (statusEl?.textContent || "").replace(/\s+/g, " ").trim();
+      const statusLabel = statusText.split(/[,，]/, 1)[0].trim();
+      const number = (name) => {
+        const raw = slider?.getAttribute(name);
+        const value = Number(raw);
+        return Number.isFinite(value) ? value : null;
+      };
+      const checked = [...node.querySelectorAll("[role='menuitemradio'][aria-checked='true']")]
+        .map((el) => (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim())
+        .filter(Boolean);
+      return {
+        view,
+        explicit: header?.getAttribute("data-explicit-model") || null,
+        model: model || null,
+        effort: statusLabel || effort || null,
+        headerEffort: effort || null,
+        statusText: statusText || null,
+        now: number("aria-valuenow"),
+        min: number("aria-valuemin"),
+        max: number("aria-valuemax"),
+        checked: checked[0] || null,
+      };
+    });
+  }
+
+  async modernReopenSimplePicker() {
+    const page = await this.page();
+    await this.closeAdvancedMenus();
+    const trigger = await this.advancedControlButton();
+    if (!trigger) return false;
+    await this.click(trigger, "reopen-modern-picker");
+    await page.waitForTimeout(280);
+    const snapshot = await this.modernPickerSnapshot();
+    return snapshot?.view === "simple";
+  }
+
+  async modernPickerAdvancedSettings() {
+    let snapshot = await this.modernPickerSnapshot();
+    if (!snapshot) return null;
+    if (snapshot.view !== "simple") {
+      if (!(await this.modernReopenSimplePicker())) return null;
+      snapshot = await this.modernPickerSnapshot();
+      if (!snapshot || snapshot.view !== "simple") return null;
+    }
+    const root = await this.modernPickerRoot();
+    if (!root) return null;
+    const toggle = root.locator(SELECTORS.modernPickerToggles.join(", ")).first();
+    const slider = root.locator("[role='slider']").first();
+    const rowLocator = (await toggle.count()) ? toggle : slider;
+    return {
+      layout: "modern-picker",
+      picker: root,
+      slider: (await slider.count()) ? slider : null,
+      modelRow: {
+        label: "Model",
+        locator: rowLocator,
+        text: `Model ${snapshot.model || ""}`.trim(),
+        value: snapshot.model || snapshot.checked || null,
+      },
+      thinkingRow: {
+        label: "Thinking effort",
+        locator: rowLocator,
+        text: `Thinking effort ${snapshot.effort || ""}`.trim(),
+        value: snapshot.effort || null,
+      },
+      pickerState: snapshot,
+    };
+  }
+
+  async modernPickerModelOptions() {
+    const root = await this.modernPickerRoot();
+    if (!root) return [];
+    const raw = await root.evaluate((node) => {
+      const active = node.querySelector("[data-active='true']") || node;
+      return [...active.querySelectorAll("[role='menuitemradio'], [role='option']")]
+        .filter((el) => {
+          const rect = el.getBoundingClientRect();
+          return rect.width > 0 && rect.height > 0;
+        })
+        .map((el) => ({
+          name: (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim(),
+          checked:
+            el.getAttribute("aria-checked") === "true" ||
+            el.getAttribute("data-model-selected") === "true",
+          ariaLabel: el.getAttribute("aria-label") || "",
+          testId: "",
+          role: el.getAttribute("role") || "",
+        }))
+        .filter((item) => item.name);
+    });
+    return uniqueBy(raw, (item) => normalize(item.name));
+  }
+
+  async modernSetTierIndex(slider, index) {
+    const page = await this.page();
+    await slider.focus();
+    await this.press(slider, "Home", "modern-tier-home");
+    await page.waitForTimeout(200);
+    for (let step = 0; step < index; step += 1) {
+      await slider.focus();
+      await this.press(slider, "ArrowRight", "modern-tier-step");
+      await page.waitForTimeout(170);
+    }
+    await page.waitForTimeout(220);
+    return this.modernPickerSnapshot();
+  }
+
+  async modernEnumerateTiers() {
+    const page = await this.page();
+    let snapshot = await this.modernPickerSnapshot();
+    if (!snapshot) return null;
+    if (snapshot.view !== "simple") {
+      if (!(await this.modernReopenSimplePicker())) return null;
+      snapshot = await this.modernPickerSnapshot();
+      if (!snapshot || snapshot.view !== "simple") return null;
+    }
+    const root = await this.modernPickerRoot();
+    if (!root) return null;
+    const slider = root.locator("[role='slider']").first();
+    if (!(await slider.count())) return null;
+    const min = Number.isFinite(snapshot.min) ? snapshot.min : 0;
+    const max = Number.isFinite(snapshot.max) ? snapshot.max : 4;
+    if (max < min || max - min > 20) return null;
+    const original = Number.isFinite(snapshot.now) ? snapshot.now : min;
+    await slider.focus();
+    await this.press(slider, "Home", "modern-tier-home");
+    await page.waitForTimeout(220);
+    const tiers = [];
+    for (let index = min; index <= max; index += 1) {
+      const state = await this.modernPickerSnapshot();
+      if (state && state.now === index) {
+        tiers.push({
+          index,
+          model: state.model || null,
+          label: state.effort || state.headerEffort || null,
+        });
+      }
+      if (index < max) {
+        await slider.focus();
+        await this.press(slider, "ArrowRight", "modern-tier-next");
+        await page.waitForTimeout(240);
+      }
+    }
+    if (original !== max) await this.modernSetTierIndex(slider, original);
+    return { slider, min, max, original, tiers, current: snapshot };
+  }
+
+  modernTierPillMatches(displayed, label) {
+    const want = normalize(label);
+    const got = normalize(displayed);
+    if (!want || !got) return false;
+    return got === want || got.endsWith(` ${want}`) || got.startsWith(`${want} `);
+  }
+
+  async selectModernTier(answerTier, { displayedBefore = null, allowFallback = false } = {}) {
+    const wanted = normalize(answerTier);
+    const enumerated = await this.modernEnumerateTiers();
+    if (!enumerated) {
+      await this.closeAdvancedMenus();
+      throw new ChatGPTWebError("新版模型选择器中没有找到可访问的强度滑杆。", {
+        requested: answerTier,
+        displayedBefore,
+        url: (await this.page()).url(),
+      });
+    }
+    const tiers = enumerated.tiers;
+    let target = tiers.find((tier) => normalize(tier.label) === wanted) || null;
+    let resolvedBy = "label";
+    if (!target && isProTier(answerTier) && tiers.length) {
+      target = tiers[tiers.length - 1];
+      resolvedBy = "pro-highest";
+    }
+    if (!target && allowFallback && tiers.length >= 2) {
+      // Legacy "极高" was the second-highest slider stop. The merged picker
+      // may label that stop differently per model (for example "轻度" on the
+      // implicit 默认 ladder), so fall back to the same position instead of
+      // hard-coding a label a UI revision may have renamed.
+      target = tiers[tiers.length - 2];
+      resolvedBy = "second-highest";
+    }
+    if (!target && allowFallback && tiers.length === 1) {
+      target = tiers[0];
+      resolvedBy = "only-stop";
+    }
+    if (!target) {
+      await this.closeAdvancedMenus();
+      throw new ChatGPTWebError("请求的能力档位不在新版模型选择器的强度滑杆中。", {
+        requested: answerTier,
+        displayedBefore,
+        available: tiers.map((tier) => tier.label),
+      });
+    }
+    const observed = await this.modernSetTierIndex(enumerated.slider, target.index);
+    await this.closeAdvancedMenus();
+    const displayed = await this.answerTierControlLabel();
+    const verifiedByPill = this.modernTierPillMatches(displayed, target.label);
+    const verifiedBySlider =
+      normalize(observed?.effort) === normalize(target.label) && observed?.now === target.index;
+    if (!verifiedByPill && !verifiedBySlider) {
+      throw new ChatGPTWebError("能力档位切换后未通过页面校验，因此未发送提示词。", {
+        requested: answerTier,
+        target,
+        observed,
+        displayed,
+      });
+    }
+    this.#answerTier = target.label;
+    return {
+      requested: answerTier,
+      selected: target.label,
+      model: target.model || null,
+      changed: enumerated.original !== target.index,
+      before: displayedBefore,
+      resolvedBy,
+      control: observed,
+      tiers,
+      verifiedBy: verifiedByPill ? "modern-picker-pill" : "modern-picker-slider",
+    };
+  }
+
+  async selectModernModel(model, opened) {
+    const page = await this.page();
+    const wanted = normalize(model);
+    const stateBefore = opened.pickerState || {};
+    const currentModel = opened.modelRow?.value || "";
+    if (normalize(currentModel) === wanted) {
+      await this.closeAdvancedMenus();
+      return { requested: model, selected: currentModel, changed: false, model: currentModel };
+    }
+    await this.clickAdvancedRow(opened.modelRow);
+    await page.waitForTimeout(300);
+    let options = await this.modernPickerModelOptions();
+    if (!options.length) options = await this.visibleMenuOptions();
+    const matches = rankTextMatch(options, model, (item) => item.name);
+    if (!matches.length) {
+      await this.closeAdvancedMenus();
+      throw new ChatGPTWebError("请求的模型不在当前账号显示的模型菜单中。", {
+        requested: model,
+        available: options.map((item) => item.name),
+      });
+    }
+    const best = matches[0];
+    const tied = matches.filter((entry) => entry.score === best.score);
+    if (best.score < 100 && tied.length > 1) {
+      await this.closeAdvancedMenus();
+      throw new ChatGPTWebError("模型名称匹配到多个选项，请使用更完整的名称。", {
+        requested: model,
+        matches: tied.map((entry) => entry.item.name),
+      });
+    }
+    const option = best.item;
+    const root = await this.modernPickerRoot();
+    if (!root) throw new ChatGPTWebError("模型列表在点击前已关闭。", { requested: model });
+    const radio = root
+      .locator("[data-active='true'] [role='menuitemradio'], [data-active='true'] [role='option']")
+      .filter({ hasText: option.name })
+      .last();
+    await this.click(radio, "select-modern-model");
+    await page.waitForTimeout(450);
+    let stateAfter = await this.modernPickerSnapshot();
+    if (!stateAfter || stateAfter.view !== "simple") {
+      await this.closeAdvancedMenus();
+      const trigger = await this.advancedControlButton();
+      if (trigger) {
+        await this.click(trigger, "verify-modern-model");
+        await page.waitForTimeout(300);
+        stateAfter = await this.modernPickerSnapshot();
+      }
+    }
+    await this.closeAdvancedMenus();
+    const verifiedModel = stateAfter?.model || null;
+    const checked = stateAfter?.checked || null;
+    const modelMatches =
+      normalize(option.name) === normalize(checked) ||
+      normalize(option.name) === normalize(verifiedModel) ||
+      (verifiedModel && normalize(option.name).includes(normalize(verifiedModel))) ||
+      (verifiedModel && normalize(verifiedModel).includes(normalize(option.name)));
+    if (!modelMatches) {
+      throw new ChatGPTWebError("模型切换后未通过页面校验。", {
+        requested: model,
+        clicked: option.name,
+        verifiedModel,
+        checked,
+      });
+    }
+    if (stateAfter?.effort) this.#answerTier = stateAfter.effort;
+    this.rememberSettings(option.name, stateAfter?.effort || null);
+    return {
+      requested: model,
+      clicked: option.name,
+      selected: option.name,
+      pageModel: verifiedModel,
+      explicit: stateAfter?.explicit === "true",
+      effort: stateAfter?.effort || null,
+      changed: !(normalize(stateBefore.model) === normalize(verifiedModel) && normalize(stateBefore.checked) === normalize(option.name)),
+      verifiedBy: "modern-picker",
+    };
+  }
+
+  async selectModernThinkingLevel(thinkingLevel, opened) {
+    const wanted = normalize(thinkingLevel);
+    const current = opened.thinkingRow?.value;
+    if (normalize(current) === wanted) {
+      await this.closeAdvancedMenus();
+      return { requested: thinkingLevel, selected: current, changed: false };
+    }
+    const enumerated = await this.modernEnumerateTiers();
+    if (!enumerated) {
+      await this.closeAdvancedMenus();
+      throw new ChatGPTWebError("新版模型选择器的强度滑杆没有公开可安全遍历的范围。", {
+        requested: thinkingLevel,
+      });
+    }
+    const tiers = enumerated.tiers;
+    const sameModel = tiers.filter(
+      (tier) => normalize(tier.model) === normalize(opened.pickerState?.model),
+    );
+    const pool = sameModel.length ? sameModel : tiers;
+    const target = pool.find((tier) => normalize(tier.label) === wanted) || null;
+    if (!target) {
+      await this.closeAdvancedMenus();
+      throw new ChatGPTWebError("请求的思考强度不在当前强度滑杆中。", {
+        requested: thinkingLevel,
+        current,
+        model: opened.pickerState?.model || null,
+        available: pool.map((tier) => tier.label),
+      });
+    }
+    const observed = await this.modernSetTierIndex(enumerated.slider, target.index);
+    await this.closeAdvancedMenus();
+    const displayed = await this.answerTierControlLabel();
+    if (
+      normalize(observed?.effort) !== normalize(target.label) ||
+      !this.modernTierPillMatches(displayed, target.label)
+    ) {
+      throw new ChatGPTWebError("思考强度切换后未通过页面校验。", {
+        requested: thinkingLevel,
+        target,
+        observed,
+        displayed,
+      });
+    }
+    this.#answerTier = target.label;
+    this.rememberSettings(opened.pickerState?.model || opened.modelRow.value, target.label);
+    return {
+      requested: thinkingLevel,
+      selected: target.label,
+      model: target.model || opened.pickerState?.model || null,
+      changed: enumerated.original !== target.index,
+      available: pool.map((tier) => tier.label),
+      verifiedBy: "modern-picker-slider",
+    };
+  }
+
   async openAdvancedSettings() {
     await this.ensureSignedIn();
     const page = await this.page();
@@ -2633,6 +3111,9 @@ export class ChatGPTBrowser {
 
     const direct = await this.directAdvancedSettings();
     if (direct) return direct;
+
+    const modern = await this.modernPickerAdvancedSettings();
+    if (modern) return modern;
 
     modelRow = await this.advancedRow(SELECTORS.modelRowLabels);
     thinkingRow = await this.advancedRow(SELECTORS.thinkingRowLabels);
@@ -2764,7 +3245,18 @@ export class ChatGPTBrowser {
       models = await this.visibleMenuOptions();
       current = await this.currentModel();
     } else {
-      const { modelRow, thinkingRow } = await this.openAdvancedSettings();
+      const opened = await this.openAdvancedSettings();
+      if (opened.layout === "modern-picker") {
+        const stateBefore = opened.pickerState || {};
+        await this.clickAdvancedRow(opened.modelRow);
+        await page.waitForTimeout(300);
+        models = await this.modernPickerModelOptions();
+        const checked = models.find((item) => item.checked)?.name;
+        current = checked || stateBefore.checked || stateBefore.model || opened.modelRow.value;
+        await this.closeAdvancedMenus();
+        return { current, models };
+      }
+      const { modelRow, thinkingRow } = opened;
       current = modelRow.value;
       await this.clickAdvancedRow(modelRow);
       models = await this.visibleMenuOptions({
@@ -2784,7 +3276,11 @@ export class ChatGPTBrowser {
       await this.openLegacyModelMenu();
       options = await this.visibleMenuOptions();
     } else {
-      const { modelRow, thinkingRow } = await this.openAdvancedSettings();
+      const opened = await this.openAdvancedSettings();
+      if (opened.layout === "modern-picker") {
+        return this.selectModernModel(model, opened);
+      }
+      const { modelRow, thinkingRow } = opened;
       observedThinkingLevel = thinkingRow.value;
       if (normalize(modelRow.value) === normalize(model)) {
         await this.closeAdvancedMenus();
@@ -2839,6 +3335,28 @@ export class ChatGPTBrowser {
     const { modelRow, thinkingRow, layout, slider: directSlider } =
       await this.openAdvancedSettings();
     const current = thinkingRow.value;
+    if (layout === "modern-picker") {
+      const modernState = await this.modernPickerSnapshot();
+      const enumerated = await this.modernEnumerateTiers();
+      await this.closeAdvancedMenus();
+      return {
+        current: modernState?.effort || current,
+        model: modernState?.model || null,
+        levels: (enumerated?.tiers || []).map((tier) => ({
+          name: tier.label,
+          model: tier.model,
+        })),
+        tiers: enumerated?.tiers || [],
+        control: {
+          type: "slider",
+          now: modernState?.now,
+          min: modernState?.min,
+          max: modernState?.max,
+          current: modernState?.effort || current,
+        },
+        note: "当前网页把模型与思考强度合并在一个选择器中；强度档位标签随所选模型变化。",
+      };
+    }
     if (layout === "direct-picker") {
       const slider = await this.answerTierSliderState(directSlider);
       await this.closeAdvancedMenus();
@@ -2942,6 +3460,9 @@ export class ChatGPTBrowser {
     if (normalize(thinkingRow.value) === normalize(thinkingLevel)) {
       await this.closeAdvancedMenus();
       return { requested: thinkingLevel, selected: thinkingRow.value, changed: false };
+    }
+    if (opened.layout === "modern-picker") {
+      return this.selectModernThinkingLevel(thinkingLevel, opened);
     }
     if (opened.layout === "direct-picker") {
       const sliderState = await this.answerTierSliderState(opened.slider);
@@ -3114,9 +3635,16 @@ export class ChatGPTBrowser {
 
   async webSearchState() {
     const composer = await this.composer();
-    const hint = composer.locator(SELECTORS.webSearchHints.join(", ")).first();
+    const hint = composer
+      ? await (async () => {
+          const form = composer.locator("xpath=ancestor::form[1]");
+          const scope = (await form.count()) > 0 ? form : composer;
+          const candidate = scope.locator(SELECTORS.webSearchHints.join(", ")).first();
+          return (await candidate.count()) > 0 ? candidate : null;
+        })()
+      : null;
     const selected =
-      (await hint.count()) > 0 && (await hint.isVisible().catch(() => false));
+      Boolean(hint) && (await hint.isVisible().catch(() => false));
     return {
       selected,
       label: selected
@@ -3136,13 +3664,32 @@ export class ChatGPTBrowser {
     return state;
   }
 
+  /**
+   * Locate the "+" capability menu button that lives on the composer
+   * toolbar.  Scoping it to the composer's <form> keeps the sidebar's
+   * unrelated "添加新项目" button (which also contains 添加) from winning.
+   */
+  async composerMenuButton() {
+    const composer = await this.composer();
+    if (composer) {
+      const form = composer.locator("xpath=ancestor::form[1]");
+      if ((await form.count()) > 0) {
+        for (const selector of SELECTORS.attachmentButton) {
+          const candidate = form.locator(selector).filter({ visible: true }).first();
+          if (await candidate.isVisible().catch(() => false)) return candidate;
+        }
+      }
+    }
+    return this.firstVisible(SELECTORS.attachmentButton, { timeout: 800 });
+  }
+
   async enableWebSearch() {
     await this.ensureSignedIn();
     const current = await this.webSearchState();
     if (current.selected) return { ...current, changed: false };
 
     const page = await this.page();
-    const menuButton = await this.firstVisible(SELECTORS.attachmentButton, { timeout: 1_500 });
+    const menuButton = await this.composerMenuButton();
     if (!menuButton) {
       throw new ChatGPTWebError("没有找到 ChatGPT 输入框的能力菜单。", {
         url: page.url(),
@@ -3162,6 +3709,9 @@ export class ChatGPTBrowser {
         "[data-fill][tabindex='0']",
         ".group.__menu-item[tabindex='0']",
         "[role='menuitem'], [role='menuitemradio'], [role='option']",
+        // 2026 layout: capability menu entries are plain <button> rows
+        // (text = title + description) inside an elevated surface panel.
+        "button",
       ];
       for (const selector of selectors) {
         const matches = page.locator(selector).filter({ hasText: label });
@@ -3245,7 +3795,7 @@ export class ChatGPTBrowser {
       await this.pageInteraction("set-upload-files");
       await input.setInputFiles(paths);
     } else {
-      const attach = await this.firstVisible(SELECTORS.attachmentButton, { timeout: 800 });
+      const attach = await this.composerMenuButton();
       if (!attach) throw new ChatGPTWebError("没有找到 ChatGPT 的文件上传控件。");
       let chooserPromise = page.waitForEvent("filechooser", { timeout: 1_200 }).catch(() => null);
       await this.click(attach, "open-attachment-menu");
@@ -3291,19 +3841,44 @@ export class ChatGPTBrowser {
       ...SELECTORS.assistantMessages,
     ].join(", ");
     return page.locator(selector).evaluateAll((elements) =>
-      elements.map((element, index) => ({
-        index,
-        author:
+      elements
+        .filter((element) => {
+          const rect = element.getBoundingClientRect();
+          return rect.width > 0 && rect.height > 0;
+        })
+        .map((element, index) => {
+        const directAuthor =
           element.getAttribute("data-message-author-role") ||
           element.getAttribute("data-turn") ||
-          null,
-        id:
+          null;
+        const author =
+          directAuthor ||
+          (element.closest(
+            "[data-transcript-key='assistant-item'], [data-turn-response='answer'], [data-chatgpt-assistant-response]",
+          )
+            ? "assistant"
+            : element.closest(
+                  "[data-transcript-key^='user-message'], [data-user-message-bubble='true']",
+                )
+              ? "user"
+              : null);
+        const id =
           element.getAttribute("data-message-id") ||
           element.getAttribute("data-testid") ||
           element.id ||
-          null,
-        text: element.innerText || element.textContent || "",
-      })),
+          element.getAttribute("data-transcript-key") ||
+          element.closest("[data-response-body]")?.getAttribute("data-response-body") ||
+          element.closest("[data-chatgpt-search-message-ids]")?.getAttribute(
+            "data-chatgpt-search-message-ids",
+          ) ||
+          null;
+        return {
+          index,
+          author,
+          id,
+          text: element.innerText || element.textContent || "",
+        };
+      }),
     );
   }
 
@@ -3358,7 +3933,9 @@ export class ChatGPTBrowser {
     return page.evaluate(() => {
       const anchor =
         document.querySelector("[data-message-author-role]") ||
-        document.querySelector("section[data-turn], article[data-turn]");
+        document.querySelector(
+          "section[data-turn], article[data-turn], [data-transcript-key], [data-chatgpt-assistant-response]",
+        );
       let element = anchor;
       while (element) {
         const style = getComputedStyle(element);
@@ -3390,7 +3967,9 @@ export class ChatGPTBrowser {
     return page.evaluate(() => {
       const anchor =
         document.querySelector("[data-message-author-role]") ||
-        document.querySelector("section[data-turn], article[data-turn]");
+        document.querySelector(
+          "section[data-turn], article[data-turn], [data-transcript-key], [data-chatgpt-assistant-response]",
+        );
       let element = anchor;
       while (element) {
         const style = getComputedStyle(element);
@@ -3418,7 +3997,9 @@ export class ChatGPTBrowser {
     await page.evaluate((desiredTop) => {
       const anchor =
         document.querySelector("[data-message-author-role]") ||
-        document.querySelector("section[data-turn], article[data-turn]");
+        document.querySelector(
+          "section[data-turn], article[data-turn], [data-transcript-key], [data-chatgpt-assistant-response]",
+        );
       let element = anchor;
       while (element) {
         const style = getComputedStyle(element);
@@ -3530,11 +4111,14 @@ export class ChatGPTBrowser {
   assistantLocator() {
     return this.#page
       .locator(SELECTORS.assistantMessages.join(", "))
+      .filter({ visible: true })
       .filter({ hasNotText: THINKING_WRAPPER_RE });
   }
 
   userLocator() {
-    return this.#page.locator(SELECTORS.userMessages.join(", "));
+    return this.#page
+      .locator(SELECTORS.userMessages.join(", "))
+      .filter({ visible: true });
   }
 
   async userMessageSnapshot() {
@@ -3548,6 +4132,9 @@ export class ChatGPTBrowser {
         element.getAttribute("data-message-id") ||
         element.getAttribute("data-testid") ||
         element.id ||
+        element.closest("[data-chatgpt-search-message-ids]")?.getAttribute(
+          "data-chatgpt-search-message-ids",
+        ) ||
         null,
     }));
     return { count, lastText: detail.text, lastId: detail.lastId };
@@ -3629,6 +4216,61 @@ export class ChatGPTBrowser {
     };
   }
 
+  /**
+   * Export the complete current conversation as a Markdown file (agx-style
+   * `/export`).  Unlike archiveConversation() this accepts an explicit output
+   * path and can be invoked without rotating the conversation.
+   */
+  async exportConversationMarkdown({ outputPath = null } = {}) {
+    const page = await this.page();
+    const conversationId = conversationIdFromUrl(page.url()) || "unknown";
+    const transcript = await this.loadCompleteTranscript({ restoreScroll: false });
+    const turns = [];
+    const roleCounts = { user: 0, assistant: 0 };
+    for (const message of transcript.messages) {
+      const text = String(message.text || "").trim();
+      if (!text || !(message.author in roleCounts)) continue;
+      roleCounts[message.author] += 1;
+      const label = message.author === "user" ? "User" : "Assistant";
+      turns.push(`## ${label} ${roleCounts[message.author]}\n\n${text}`);
+    }
+    const now = new Date();
+    const stamp = now.toISOString().replace(/[:.]/g, "-");
+    const safeId = conversationId.replace(/[^a-zA-Z0-9_-]/g, "_");
+    const target = outputPath
+      ? path.resolve(outputPath)
+      : path.join(CONTEXT_ARCHIVE_DIR, `${safeId}_${stamp}.md`);
+    const content = [
+      "# ChatGPT conversation export",
+      "",
+      `- exported_at: ${now.toISOString()}`,
+      `- conversation_id: ${conversationId}`,
+      `- source_url: ${page.url()}`,
+      `- message_count: ${transcript.messageCount}`,
+      `- user_message_count: ${roleCounts.user}`,
+      `- assistant_message_count: ${roleCounts.assistant}`,
+      `- transcript_source: ${transcript.source || "unknown"}`,
+      "",
+      ...turns,
+      turns.length ? "" : "(No complete transcript was available.)",
+      "",
+    ].join("\n");
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    const temporaryPath = `${target}.${process.pid}.tmp`;
+    await fs.writeFile(temporaryPath, content, { mode: 0o600 });
+    await fs.rename(temporaryPath, target);
+    return {
+      exported: true,
+      path: target,
+      conversationId,
+      url: page.url(),
+      turnCount: turns.length,
+      userMessageCount: roleCounts.user,
+      assistantMessageCount: roleCounts.assistant,
+      messageCount: transcript.messageCount,
+    };
+  }
+
   async ensureConversationCapacity({ allowRotate = false } = {}) {
     const stats = await this.conversationTurnStats();
     if (!stats.shouldRotate) return { rotated: false, stats };
@@ -3663,6 +4305,7 @@ export class ChatGPTBrowser {
     wait = true,
     timeoutMs = RESPONSE_TIMEOUT_MS,
     refresh = true,
+    onText = null,
   } = {}) {
     const refreshResult = refresh
       ? await this.refreshBeforeSend({ reason: "submit-prompt" })
@@ -3707,16 +4350,61 @@ export class ChatGPTBrowser {
       },
     });
 
-    await page.waitForFunction(
-      ({ selectors, count }) => {
-        const elements = document.querySelectorAll(selectors);
-        return elements.length > count;
-      },
-      { selectors: SELECTORS.userMessages.join(", "), count: userBefore },
-      { timeout: ACTION_TIMEOUT_MS },
-    ).catch(() => {});
-
-    const userAfterSnapshot = await this.userMessageSnapshot();
+    // Wait briefly for the user turn to render.  Only VISIBLE message
+    // nodes count: the 2026 layout keeps the previous conversation rendered
+    // (but hidden) after switching chats, so node counts alone lie.
+    const appendedVisibleUser = async () => {
+      const snap = await this.userMessageSnapshot();
+      const appended =
+        snap.count > userBeforeSnapshot.count ||
+        (Boolean(userBeforeSnapshot.lastId) &&
+          Boolean(snap.lastId) &&
+          snap.lastId !== userBeforeSnapshot.lastId);
+      return { snap, appended };
+    };
+    let waited = { snap: await this.userMessageSnapshot(), appended: false };
+    const visibleDeadline = Date.now() + Math.min(ACTION_TIMEOUT_MS, 4_000);
+    while (Date.now() < visibleDeadline) {
+      waited = await appendedVisibleUser();
+      if (waited.appended) break;
+      await page.waitForTimeout(200);
+    }
+    if (!waited.appended) {
+      // The first programmatic click can be swallowed while an attachment
+      // is still being processed or the composer has just been refilled.
+      // Retry ONCE with a real pointer click / Enter only when the page
+      // shows no sign that anything was submitted (prompt still sitting in
+      // the composer, no active generation running).
+      const composerNow = await this.composer();
+      const stillDraft = composerNow
+        ? normalize(await this.composerText(composerNow)) === normalize(promptText)
+        : false;
+      const generating =
+        (await page
+          .locator(
+            "[data-talvt-turn-state='in_progress'], button[data-testid='stop-button'], button[aria-label='停止'], button[aria-label='Stop']",
+          )
+          .filter({ visible: true })
+          .count()
+          .catch(() => 0)) > 0;
+      if (stillDraft && generating === false) {
+        const retrySend = await this.firstVisible(SELECTORS.sendButton, { timeout: 1_500 });
+        if (retrySend && (await retrySend.isEnabled().catch(() => false))) {
+          await this.click(retrySend, "send-prompt-click-retry").catch(async () => {
+            await this.domClick(retrySend, "send-prompt-click-retry-dom").catch(() => {});
+          });
+        } else if (composerNow) {
+          await this.press(composerNow, "Enter", "send-prompt-enter-retry").catch(() => {});
+        }
+        const retryDeadline = Date.now() + 10_000;
+        while (Date.now() < retryDeadline) {
+          await page.waitForTimeout(250);
+          waited = await appendedVisibleUser();
+          if (waited.appended) break;
+        }
+      }
+    }
+    const userAfterSnapshot = waited.snap;
     const userMessageAppendVerified =
       userAfterSnapshot.count > userBeforeSnapshot.count ||
       (Boolean(userBeforeSnapshot.lastId) &&
@@ -3766,6 +4454,7 @@ export class ChatGPTBrowser {
         baselineResponse: assistantBeforeText,
         timeoutMs: effectiveTimeoutMs,
         conversationCapacity: capacity,
+        onText,
       });
       await updateRuntimeState({ activeGeneration: null, lastGenerationCompletedAt: Date.now() });
       return {
@@ -3810,6 +4499,7 @@ export class ChatGPTBrowser {
     baselineResponse = "",
     timeoutMs = RESPONSE_TIMEOUT_MS,
     conversationCapacity = null,
+    onText = null,
   } = {}) {
     const page = await this.page();
     const signal = this.signal();
@@ -3817,8 +4507,28 @@ export class ChatGPTBrowser {
     const baseline =
       assistantBefore ?? Math.max(0, (await this.assistantLocator().count()) - 1);
     const unlimited = timeoutMs == null;
+    // Optional live-text callback (used by the HTTP gateway for SSE
+    // streaming).  The page-level binding is exposed once per page object and
+    // dispatches to the current listener so stale callbacks never fire.
+    let streamCallback = false;
+    if (typeof onText === "function") {
+      if (!this.#streamExposedPages.has(page)) {
+        await page
+          .exposeFunction("__chatgptMcpStreamText", (text) => {
+            try {
+              this.#streamListener?.(String(text ?? ""));
+            } catch {
+              // A consumer callback must never break the DOM observer.
+            }
+          })
+          .catch(() => {});
+        this.#streamExposedPages.add(page);
+      }
+      this.#streamListener = onText;
+      streamCallback = true;
+    }
     const observerPromise = page.evaluate(
-      ({ assistantSelectors, stopSelectors, baselineCount, baselineResponse, timeout }) =>
+      ({ assistantSelectors, stopSelectors, baselineCount, baselineResponse, timeout, streamCallback }) =>
         new Promise((resolve) => {
           const visible = (element) => {
             if (!(element instanceof HTMLElement)) return false;
@@ -3831,12 +4541,14 @@ export class ChatGPTBrowser {
             const rateLimited =
               /请求过于频繁|too many requests|request.*too frequent/i.test(body) &&
               /稍等|分钟|try again|wait/i.test(body);
-            const assistant = [...document.querySelectorAll(assistantSelectors)].filter(
-              (element) =>
-                !/^\s*(?:thinking|思考)(?:\s*(?:[.…:：]|$))/iu.test(
-                  element.innerText || element.textContent || "",
-                ),
-            );
+            const assistant = [...document.querySelectorAll(assistantSelectors)]
+              .filter(visible)
+              .filter(
+                (element) =>
+                  !/^\s*(?:thinking|思考)(?:\s*(?:[.…:：]|$))/iu.test(
+                    element.innerText || element.textContent || "",
+                  ),
+              );
             const last = assistant.at(-1);
             const response = (last?.innerText || last?.textContent || "").trim();
             const stop = [...document.querySelectorAll(stopSelectors)].some(visible);
@@ -3845,15 +4557,20 @@ export class ChatGPTBrowser {
             // button or the legacy streaming marker.  Treat its shimmer as
             // active generation; otherwise waitForResponse returns before
             // the final answer is attached to the same assistant node.
-            const streaming = Boolean(
-              last?.querySelector(
-                "[data-is-streaming='true'], .result-streaming, [class*='loading-shimmer'], [data-testid*='thinking']",
-              ),
-            );
+            const streaming =
+              Boolean(
+                last?.querySelector(
+                  "[data-is-streaming='true'], .result-streaming, [class*='loading-shimmer'], [data-testid*='thinking']",
+                ),
+              ) ||
+              [...document.querySelectorAll(
+                "[data-talvt-turn-state='in_progress'], [data-talvt-turn-state='streaming']",
+              )].some(visible);
             return { count: assistant.length, response, stop, streaming, rateLimited };
           };
           let stableText = "";
           let stableSince = Date.now();
+          let lastStreamText = "";
           let stableTimer = null;
           let timeoutTimer = null;
           let observer = null;
@@ -3874,6 +4591,19 @@ export class ChatGPTBrowser {
           const inspect = () => {
             const state = read();
             if (state.rateLimited) return finish({ status: "rate-limited", ...state });
+            if (
+              streamCallback &&
+              state.response &&
+              state.response !== lastStreamText &&
+              (state.count > baselineCount || state.response !== baselineResponse)
+            ) {
+              lastStreamText = state.response;
+              try {
+                window.__chatgptMcpStreamText?.(state.response);
+              } catch {
+                // Streaming observers must never break the completion check.
+              }
+            }
             if (state.response !== stableText) {
               stableText = state.response;
               stableSince = Date.now();
@@ -3921,7 +4651,14 @@ export class ChatGPTBrowser {
             subtree: true,
             characterData: true,
             attributes: true,
-            attributeFilter: ["data-is-streaming", "aria-label", "disabled"],
+            attributeFilter: [
+              "data-is-streaming",
+              "aria-label",
+              "disabled",
+              "data-talvt-turn-state",
+              "data-final-response",
+              "data-local-conversation-final-assistant",
+            ],
           });
           if (timeout != null) {
             timeoutTimer = setTimeout(() => finish({ status: "timeout", ...read() }), timeout);
@@ -3934,13 +4671,19 @@ export class ChatGPTBrowser {
         baselineCount: baseline,
         baselineResponse,
         timeout: unlimited ? null : timeoutMs,
+        streamCallback,
       },
     );
-    const observed = await raceWithAbort(observerPromise, signal, () =>
-      page.evaluate(() => {
-        window.dispatchEvent(new Event("__chatgpt_mcp_cancel_wait__"));
-      }),
-    );
+    let observed;
+    try {
+      observed = await raceWithAbort(observerPromise, signal, () =>
+        page.evaluate(() => {
+          window.dispatchEvent(new Event("__chatgpt_mcp_cancel_wait__"));
+        }),
+      );
+    } finally {
+      if (streamCallback) this.#streamListener = null;
+    }
 
     if (observed.status === "rate-limited" || observed.status === "network-rate-limited") {
       const scope =
@@ -4006,6 +4749,7 @@ export class ChatGPTBrowser {
     temporary = false,
     wait = true,
     timeoutMs = RESPONSE_TIMEOUT_MS,
+    onText = null,
   }) {
     let rotation = null;
     if (newChat || temporary) {
@@ -4040,6 +4784,7 @@ export class ChatGPTBrowser {
       wait,
       timeoutMs: effectiveTimeoutMs,
       refresh: false,
+      onText,
     });
     return {
       ...result,
@@ -4455,15 +5200,21 @@ export class ChatGPTBrowser {
     const lastAssistantText = lastAssistant
       ? await lastAssistant.innerText().catch(() => "")
       : "";
-    const streaming = lastAssistant
-      ? await lastAssistant
-          .locator(
-            "[data-is-streaming='true'], .result-streaming, [class*='loading-shimmer'], [data-testid*='thinking']",
-          )
+    const streaming = Boolean(
+      (lastAssistant
+        ? await lastAssistant
+            .locator(
+              "[data-is-streaming='true'], .result-streaming, [class*='loading-shimmer'], [data-testid*='thinking']",
+            )
+            .count()
+            .then((value) => value > 0)
+            .catch(() => false)
+        : false) ||
+        (await page
+          .locator("[data-talvt-turn-state='in_progress'], [data-talvt-turn-state='streaming']")
           .count()
-          .then((value) => value > 0)
-          .catch(() => false)
-      : false;
+          .catch(() => 0)) > 0,
+    );
     // A completed response can leave an empty assistant placeholder after
     // streaming finishes. Preserve the PR's node-count/change completion rule.
     const generationComplete = Boolean(

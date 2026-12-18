@@ -18,7 +18,10 @@ export function chromeExecutableCandidates({
   env = process.env,
   home = os.homedir(),
 } = {}) {
-  if (env.CHATGPT_WEB_CHROME) return [path.resolve(env.CHATGPT_WEB_CHROME)];
+  // Resolve with the *requested* platform's path semantics so callers (and
+  // tests) can ask about a foreign platform without host-specific prefixes.
+  const pathApi = platform === "win32" ? path.win32 : path.posix;
+  if (env.CHATGPT_WEB_CHROME) return [pathApi.resolve(env.CHATGPT_WEB_CHROME)];
 
   if (platform === "darwin") {
     return unique([
@@ -208,3 +211,46 @@ export const CONTEXT_ARCHIVE_DIR = path.resolve(
 );
 
 export const MAX_HISTORY_RESULTS = 50;
+
+// ---------------------------------------------------------------------------
+// Fusion upgrade (agx-inspired): local OpenAI/Anthropic/Gemini API gateway and
+// hardened remote MCP over HTTP.  Both servers are loopback-only by default.
+// ---------------------------------------------------------------------------
+export const GATEWAY_CONFIG_FILE = path.resolve(
+  process.env.CHATGPT_WEB_GATEWAY_CONFIG ||
+    path.join(os.homedir(), ".chatgpt-web-mcp", "gateway-config.json"),
+);
+export const GATEWAY_PID_FILE = path.resolve(
+  process.env.CHATGPT_WEB_GATEWAY_PID ||
+    path.join(os.homedir(), ".chatgpt-web-mcp", "gateway.pid"),
+);
+export const GATEWAY_LOG_FILE = path.resolve(
+  process.env.CHATGPT_WEB_GATEWAY_LOG ||
+    path.join(os.homedir(), ".chatgpt-web-mcp", "gateway.log"),
+);
+export const GATEWAY_HOST = process.env.CHATGPT_WEB_GATEWAY_HOST || "127.0.0.1";
+export const GATEWAY_PORT = Number(process.env.CHATGPT_WEB_GATEWAY_PORT || 18080);
+export const GATEWAY_TIMEOUT_MS = Number(
+  process.env.CHATGPT_WEB_GATEWAY_TIMEOUT_MS || RESPONSE_TIMEOUT_MS,
+);
+export const GATEWAY_NO_AUTH = /^(1|true|yes)$/i.test(
+  process.env.CHATGPT_WEB_GATEWAY_NO_AUTH || "false",
+);
+
+export const MCP_HTTP_CONFIG_FILE = path.resolve(
+  process.env.CHATGPT_WEB_MCP_HTTP_CONFIG ||
+    path.join(os.homedir(), ".chatgpt-web-mcp", "mcp-http-config.json"),
+);
+export const MCP_HTTP_PID_FILE = path.resolve(
+  process.env.CHATGPT_WEB_MCP_HTTP_PID ||
+    path.join(os.homedir(), ".chatgpt-web-mcp", "mcp-http.pid"),
+);
+export const MCP_HTTP_LOG_FILE = path.resolve(
+  process.env.CHATGPT_WEB_MCP_HTTP_LOG ||
+    path.join(os.homedir(), ".chatgpt-web-mcp", "mcp-http.log"),
+);
+export const MCP_HTTP_HOST = process.env.CHATGPT_WEB_MCP_HTTP_HOST || "127.0.0.1";
+export const MCP_HTTP_PORT = Number(process.env.CHATGPT_WEB_MCP_HTTP_PORT || 18088);
+export const MCP_HTTP_IDLE_MINUTES = Number(
+  process.env.CHATGPT_WEB_MCP_HTTP_IDLE_MINUTES || 60,
+);

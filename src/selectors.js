@@ -13,6 +13,8 @@ export const SELECTORS = {
     "button[aria-label='发送提示']",
     "button[aria-label='Send message']",
     "button[aria-label='发送消息']",
+    "button[aria-label='Send']",
+    "button[aria-label='发送']",
   ],
   stopButton: [
     "button[data-testid='stop-button']",
@@ -23,9 +25,14 @@ export const SELECTORS = {
     "button[aria-label='停止生成']",
     "button[aria-label='停止回答']",
     "button[aria-label='停止响应']",
+    "button[aria-label='Stop']",
+    "button[aria-label='停止']",
   ],
   assistantMessages: [
     "[data-message-author-role='assistant']",
+    // 2026 layout: the assistant answer body carries this markdown style
+    // marker and contains only the answer text (role headings are siblings).
+    "[data-markdown-text-style='assistant-message']",
     // New ChatGPT layouts render a section wrapper around the role node.
     // Select the wrapper only when the role node is absent, otherwise one
     // message would be counted twice.  Thinking/reasoning wrappers are not
@@ -36,8 +43,22 @@ export const SELECTORS = {
   ],
   userMessages: [
     "[data-message-author-role='user']",
+    "[data-user-message-bubble='true']",
     "article[data-turn='user']:not(:has([data-message-author-role='user']))",
     "section[data-turn='user']:not(:has([data-message-author-role='user']))",
+  ],
+  // Markers that mean "a response is still being produced" inside the last
+  // assistant node (legacy) or on the conversation container (2026 layout
+  // keeps the active turn marker on the turn wrapper, not the answer body).
+  streamingMarkers: [
+    "[data-is-streaming='true']",
+    ".result-streaming",
+    "[class*='loading-shimmer']",
+    "[data-testid*='thinking']",
+  ],
+  activeTurnMarkers: [
+    "[data-talvt-turn-state='in_progress']",
+    "[data-talvt-turn-state='streaming']",
   ],
   fileInput: [
     "input[type='file']",
@@ -52,6 +73,13 @@ export const SELECTORS = {
   webSearchHints: [
     "[data-inline-selection-pill][data-id='search']",
     "[data-system-hint-type='search']",
+    // 2026 layout: an enabled Web search capability renders as a removable
+    // chip in the composer footer (sibling of the contenteditable).
+    "button[aria-label='移除 网页搜索']",
+    "button[aria-label*='移除 网页搜索']",
+    "button[aria-label='Remove web search']",
+    "button[aria-label*='Remove web search']",
+    "[data-composer-leading-controls] button[aria-label*='网页搜索']",
   ],
   uploadMenuItems: [
     "[role='menuitem']:has-text('Add photos & files')",
@@ -76,6 +104,18 @@ export const SELECTORS = {
   modeButtons: [
     "button[role='radio'][aria-checked]",
     "[role='radiogroup'] button[role='radio']",
+  ],
+  // Merged model picker (ChatGPT 2026 layout):
+  //   simple view   = [data-model-picker-view="simple"]   header + power slider
+  //   advanced view = [data-model-picker-view="advanced"] radio list of models
+  modernPickerRoots: [
+    "[data-radix-popper-content-wrapper]:visible [data-model-picker-view]",
+    "[data-model-picker-view]:visible",
+  ],
+  modernPickerToggles: [
+    "[data-model-picker-view-toggle='true']",
+    "[role='menuitem'][aria-label='选择模型']",
+    "[role='menuitem'][aria-label='Select model']",
   ],
   advancedLabels: [
     "高级",
@@ -116,6 +156,11 @@ export const SELECTORS = {
     "a[data-testid='create-new-chat-button']",
     "a[aria-label='New chat']",
     "a[aria-label='新建聊天']",
+    // 2026 layout: the sidebar "新聊天" entry is a plain <button>.
+    "button[aria-label='新聊天']",
+    "button[aria-label='New chat']",
+    "button:has-text('新聊天')",
+    "button:has-text('New chat')",
     "a[href='/']",
   ],
   historyLinks: [

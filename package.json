@@ -1,8 +1,8 @@
 {
   "name": "chatgpt-web-mcp",
-  "version": "0.2.1",
+  "version": "1.0.0",
   "type": "module",
-  "description": "A local MCP server that controls the ChatGPT web UI through a persistent browser profile.",
+  "description": "ChatGPT web session as a stdio MCP server, an OpenAI/Anthropic/Gemini HTTP API gateway, and a hardened remote MCP over HTTP.",
   "license": "MIT",
   "author": "Goudu66",
   "repository": {
@@ -28,6 +28,7 @@
     "scripts",
     "README.md",
     "README.en.md",
+    "CHANGELOG.md",
     "SECURITY.md",
     "CONTRIBUTING.md",
     ".env.example",
@@ -39,6 +40,11 @@
     "inspect": "node scripts/inspect.js",
     "doctor": "node scripts/doctor.js",
     "smoke": "node scripts/smoke-mcp.js",
+    "gateway": "node src/cli.js gateway",
+    "gateway:run": "node src/cli.js gateway run",
+    "mcp-http": "node src/cli.js mcp-http",
+    "chat": "node src/cli.js chat",
+    "ask": "node src/cli.js ask",
     "test": "node --test"
   },
   "engines": {

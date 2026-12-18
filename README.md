@@ -18,6 +18,9 @@
 - 遇到页面限流文字或非历史接口 HTTP 429 时熔断；历史接口 429 不触发全局熔断，不自动重试该接口
 - 对话达到 40 轮或出现 ChatGPT maximum-length banner 时，发送前先滚动加载完整 transcript（含较早历史），再归档并轮换普通对话；直接 `chatgpt_submit_prompt` 会安全拦截
 - 只记录脱敏后的异常请求方法、路径、状态码和资源类型
+- **v1.0.0 融合升级**：内置 OpenAI / Responses / Anthropic / Gemini 兼容的本地 HTTP 网关（流式 SSE、客户端工具调用、多模态上传）
+- **加固的远程 MCP（Streamable HTTP）**：隐藏路径 + 主密钥 + HMAC 限时令牌（full/readonly）+ Fail2Ban + Origin/Host 校验 + 空闲自动退出
+- 终端能力：`ask` 一次性问答（`@file` 内联）、`chat` 交互 REPL、Markdown 导出、`login --cookies` 导入登录态
 
 ## 运行要求
 
@@ -78,12 +81,143 @@ Codex 的 MCP 配置方式可参考 [OpenAI Docs](https://learn.chatgpt.com/docs
 ## CLI
 
 ```text
-chatgpt-web-mcp serve    启动 stdio MCP Server（默认命令）
-chatgpt-web-mcp login    打开专用浏览器并等待手动登录
-chatgpt-web-mcp status   读取当前本地状态
-chatgpt-web-mcp doctor   检查 Node.js、浏览器和本地数据路径
-chatgpt-web-mcp help     显示帮助
+chatgpt-web-mcp serve                       启动 stdio MCP Server（默认命令）
+chatgpt-web-mcp login [--cookies <file>]    打开专用浏览器等待手动登录，或从 cookie 文件导入
+chatgpt-web-mcp status                      读取当前本地状态
+chatgpt-web-mcp doctor                      检查 Node.js、浏览器和本地数据路径
+chatgpt-web-mcp models [--json]             列出账号当前可用模型
+chatgpt-web-mcp export [--out <file>]       把当前对话导出为 Markdown
+chatgpt-web-mcp ask "<prompt>" [options]    一次性问答（@file、--file、--model、--tier、--json 等）
+chatgpt-web-mcp chat                        交互式 REPL（/help 查看命令）
+chatgpt-web-mcp gateway [start|stop|status|key|logs]   本地多协议 HTTP 网关
+chatgpt-web-mcp mcp-http [start|stop|status|token|revoke|rotate|info]   加固远程 MCP
+chatgpt-web-mcp connect [codex|claude|opencode|gemini|guide] [--write]  客户端配置片段
+chatgpt-web-mcp help                        显示帮助
 ```
+
+## 融合升级：HTTP 网关与远程 MCP（v1.0.0）
+
+v1.0.0 参考 agx 项目（Gemini Web 网关）的架构与算法，把同一套网页会话扩展为多种接入方式：除了 stdio MCP 工具，还可以作为 OpenAI / Anthropic / Gemini 兼容的「模型端点」被任意 IDE、CLI 或聊天客户端调用。
+
+### 1. 本地多协议 API 网关
+
+```bash
+chatgpt-web-mcp gateway start          # 后台启动，默认 http://127.0.0.1:18080
+chatgpt-web-mcp gateway status
+chatgpt-web-mcp gateway stop
+chatgpt-web-mcp gateway key            # 查看 API Key（--rotate 轮换）
+```
+
+| 协议 | 端点 |
+| --- | --- |
+| OpenAI Chat Completions | `POST /v1/chat/completions`（`stream:true` 触发 SSE） |
+| OpenAI Responses（Codex CLI） | `POST /v1/responses`（含 `response.*` 流式事件） |
+| Anthropic Messages（Claude Code） | `POST /v1/messages`、`POST /v1/messages/count_tokens` |
+| Gemini generateContent | `POST /v1beta/models/{model}:generateContent`、`:streamGenerateContent?alt=sse` |
+| 模型列表 | `GET /v1/models`、`GET /v1beta/models` |
+| 健康检查 | `GET /health`（`?deep=1` 附带浏览器状态） |
+
+- **鉴权**：`Authorization: Bearer <apiKey>`；Anthropic 客户端也可用 `x-api-key`；Gemini 客户端可用 `x-goog-api-key` 或 `?key=`。Key 首次使用时自动生成并保存在 `~/.chatgpt-web-mcp/gateway-config.json`（0600）。
+- **模型 id**：`chatgpt-auto`（沿用页面当前设置）或 `chatgpt-<模型名 slug>`（例如 `chatgpt-gpt-5-6-thinking`），完整清单以 `GET /v1/models` 为准。
+- **执行流程**：每个请求映射为「新建对话 → 选择页面可用“极高”档位 → 写入编译后的单条提示词 → 等待回答」。多轮上下文由客户端每次携带，网关编译为 `[System Instruction]` / `[User]` / `[Model]` / `[Tool Result]` 标签提示词；浏览器操作继续受既有的跨进程锁、5 秒节流与熔断保护。
+- **流式**：把 DOM 的累积文本快照做增量 diff，再按各协议输出 SSE 分片（OpenAI `delta.content`、Anthropic `text_delta`、Gemini `parts[].text`）。
+- **客户端工具调用（function calling）**：`tools` 定义注入提示词；模型输出 `<cwm_call_<nonce>>{...}</cwm_call_<nonce>>` 文本信封，网关在流式阶段拦截并转换为 `tool_calls` / `tool_use` / `functionCall`，不会泄漏到正文。支持 `tool_choice` 的 `auto` / `required` / `none` / 指定函数。
+- **多模态**：`image_url` / `input_image` / `image` / `document` / `inlineData` 的 data URI 或 https URL 会落盘为临时文件并随请求上传到对话；文本文件内联进提示词。
+- **并发**：请求按进程内浏览器锁串行执行（与 MCP 调用共享同一把跨进程操作锁）。
+
+一键生成客户端配置：
+
+```bash
+chatgpt-web-mcp connect guide            # 查看全部客户端说明与当前 Key
+chatgpt-web-mcp connect codex --write    # 在 ~/.codex/config.toml 写入受控标记块
+chatgpt-web-mcp connect claude           # Anthropic 环境变量
+chatgpt-web-mcp connect opencode
+```
+
+### 2. 加固的远程 MCP（Streamable HTTP）
+
+```bash
+chatgpt-web-mcp mcp-http init            # 生成隐藏路径、主密钥与签名密钥
+chatgpt-web-mcp mcp-http start           # 后台启动，默认 127.0.0.1:18088
+chatgpt-web-mcp mcp-http token --ttl 30m # 签发限时令牌，可加 --scope readonly
+chatgpt-web-mcp mcp-http revoke <jti>    # 立即吊销
+chatgpt-web-mcp mcp-http rotate          # 轮换全部密钥（运行中的服务自动生效）
+chatgpt-web-mcp mcp-http status | stop
+```
+
+安全机制（参考 agx `mcp_http.py`）：
+
+- **隐藏路径**：只有 `/<pathSecret>/mcp` 可达，其它路径一律返回空 404，不泄露任何端点信息。
+- **双重凭据**：主密钥（`Authorization: Bearer <masterKey>`）或 HMAC-SHA256 签名的限时子令牌 `cwm1.<payload>.<sig>`（含 `jti`、`scope`、`iat`、`exp`）。
+- **只读作用域**：`--scope readonly` 令牌调用变更类工具（如 `chatgpt_send_message`）会被直接拒绝。
+- **Fail2Ban**：同一 IP 5 分钟内 5 次鉴权失败 → 封禁 15 分钟（期间同样返回空 404）。
+- **Origin/Host 校验**：只允许 localhost 或 `CHATGPT_WEB_MCP_HTTP_ALLOWED_HOSTS` 列出的主机名，防 DNS 重绑定。
+- **空闲自动退出**：默认 60 分钟无请求自动关闭（`--idle-minutes` 可调）。
+- **热加载**：`revoke` / `rotate` 等配置变更在下一个请求自动生效，无需重启。
+
+交给远程客户端的示例：
+
+```bash
+claude mcp add --transport http chatgpt-web http://127.0.0.1:18088/<pathSecret>/mcp \
+  --header "Authorization: Bearer <token>"
+```
+
+### 3. 终端与登录增强
+
+```bash
+chatgpt-web-mcp login --cookies cookies.txt   # 从 Cookie 头 / cURL / JSON / Netscape 文件导入登录态
+chatgpt-web-mcp ask "解释这段代码 @src/main.js" --file logo.png --model chatgpt-auto
+chatgpt-web-mcp chat                          # 交互 REPL：/new /model /tier /thinking /mode /status /history /resume /file /export /quit
+chatgpt-web-mcp models                        # 列出账号实际可用模型
+chatgpt-web-mcp export --out ./chat.md        # 当前对话导出 Markdown
+```
+
+`ask` 支持 `@相对路径` 内联文本文件（自动跳过 `.env`、私钥等敏感文件名，单文件上限 64 KB），`--json` 输出结构化结果，`--continue` 接着当前对话继续。
+`chat` 的每条普通输入都是一次发送；`/file` 可给下一条消息附加任意绝对路径文件。
+
+### 4. 新增 MCP 工具
+
+- `chatgpt_export_markdown`：把当前对话完整 transcript 导出为 Markdown（默认写入归档目录，可传 `outputPath`）。
+- 其余 29 个工具与旧版一致；stdio 与 HTTP 传输共用 `src/server.js` 的同一套工具面。
+
+### 新版 ChatGPT 页面适配（2026 合并模型选择器）
+
+登录后的真实页面使用了一套 2026 新版 DOM，v1.0.0 已同步适配（`src/browser.js`、`src/selectors.js`）：
+
+- **合并模型选择器**：单一菜单 `[data-model-picker-view]`，simple 视图是「模型 + 强度」头部与强度滑杆，advanced 视图是 `[role=menuitemradio]` 模型列表。`chatgpt_list_models` / `select_model` / `list_thinking_levels` / `select_thinking_level` / `answer_tier_status` / `select_answer_tier` / `select_extreme_tier` 均可正常使用；「默认」的 5 档隐式梯度与显式模型（如 GPT-6.3 Astra）的 4 档梯度（…/极高）会被逐档枚举并恢复原位。
+- **消息 DOM**：助手回答用 `[data-markdown-text-style='assistant-message']`，用户消息用 `[data-user-message-bubble='true']`；完成判定综合「无可见停止按钮 + 无 `[data-talvt-turn-state='in_progress']` + 文本稳定 2 秒」。
+- **隐藏旧对话**：新版在新建/切换对话后仍把上一段对话留在 DOM（隐藏），所有计数、空白判断、等待逻辑只认可见节点；回到 `/` 时恢复的旧提示词草稿会在新对话空白页被自动清理。
+- **能力菜单**：`+` 菜单定位在输入框 `<form>` 内，「网页搜索」开启后表现为 `button[aria-label='移除 网页搜索']` 胶囊。
+- **发送兜底**：用户消息未在数秒内出现（如附件还在处理时点击被吞）会在「提示词仍在输入框且未开始生成」的前提下用真实指针点击重试一次。
+- 说明：Plus 账号下显式选择 GPT-6.2 Sol 会被页面归并为「默认」梯度；需要精确的「极高」档请指定 `--model "GPT-6.3 Astra"`（或网关 `chatgpt-gpt-6-3-astra`）。
+
+### 架构与文件
+
+| 文件 | 职责 |
+| --- | --- |
+| `src/server.js` | MCP 工具注册工厂（stdio / HTTP 共用），含 `READONLY_TOOLS` 集合 |
+| `src/tool-protocol.js` | 移植自 agx：工具协议指令、流式信封解析器、stop 序列过滤、增量快照 diff、token 估算 |
+| `src/prompt-compiler.js` | 移植自 agx：OpenAI Chat / Responses / Anthropic / Gemini → 单条网页提示词（含多模态转临时文件） |
+| `src/gateway.js` | 多协议 HTTP 网关、运行时、模型目录与 API Key 配置 |
+| `src/mcp-http.js` | 加固 Streamable HTTP MCP：令牌、Fail2Ban、Host/Origin 守卫、热加载、空闲退出 |
+| `src/cookie-import.js` | Cookie 输入解析与 CDP 注入 |
+| `src/cli.js` / `src/cli-chat.js` | CLI 路由器、`ask`、`chat` REPL |
+| `test/fusion.test.js` / `test/gateway.test.js` | 新增离线测试（协议解析、编译器、四种协议端点、MCP HTTP 安全） |
+
+### 环境变量（网关 / MCP HTTP）
+
+| 环境变量 | 默认值 | 用途 |
+| --- | --- | --- |
+| `CHATGPT_WEB_GATEWAY_HOST` / `CHATGPT_WEB_GATEWAY_PORT` | `127.0.0.1` / `18080` | 网关监听地址 |
+| `CHATGPT_WEB_GATEWAY_TIMEOUT_MS` | 同 `CHATGPT_WEB_RESPONSE_TIMEOUT_MS` | 单次网关请求等待超时 |
+| `CHATGPT_WEB_GATEWAY_NO_AUTH` | `false` | 设为 `true` 关闭鉴权（仅限本机调试） |
+| `CHATGPT_WEB_GATEWAY_CONFIG` | `~/.chatgpt-web-mcp/gateway-config.json` | 网关配置文件 |
+| `CHATGPT_WEB_MCP_HTTP_HOST` / `CHATGPT_WEB_MCP_HTTP_PORT` | `127.0.0.1` / `18088` | 远程 MCP 监听地址 |
+| `CHATGPT_WEB_MCP_HTTP_IDLE_MINUTES` | `60` | 空闲自动退出分钟数 |
+| `CHATGPT_WEB_MCP_HTTP_ALLOWED_HOSTS` | 空 | 额外允许的 Host/Origin 主机名（逗号分隔） |
+| `CHATGPT_WEB_MCP_HTTP_CONFIG` | `~/.chatgpt-web-mcp/mcp-http-config.json` | 远程 MCP 配置 |
+
+> 网关与远程 MCP 驱动同一个 ChatGPT 网页会话，仍受既有的 5 秒节流、发送间隔与熔断约束；不绕过任何限流机制。本次升级没有新增任何 npm 依赖。
 
 ## MCP 工具
 
@@ -92,7 +226,7 @@ chatgpt-web-mcp help     显示帮助
 - 状态：`chatgpt_status`、`chatgpt_capabilities`、`chatgpt_browser_lifecycle`
 - 对话：`chatgpt_new_chat`、`chatgpt_set_temporary`、`chatgpt_list_history`、`chatgpt_search_history`、`chatgpt_select_history`
 - 设置：`chatgpt_list_modes`、`chatgpt_select_mode`、`chatgpt_list_models`、`chatgpt_select_model`、`chatgpt_list_thinking_levels`、`chatgpt_select_thinking_level`、`chatgpt_answer_tier_status`、`chatgpt_select_answer_tier`
-- 输入与输出：`chatgpt_write_prompt`、`chatgpt_upload_files`、`chatgpt_submit_prompt`、`chatgpt_send_message`、`chatgpt_get_latest_response`、`chatgpt_archive_conversation`
+- 输入与输出：`chatgpt_write_prompt`、`chatgpt_upload_files`、`chatgpt_submit_prompt`、`chatgpt_send_message`、`chatgpt_get_latest_response`、`chatgpt_archive_conversation`、`chatgpt_export_markdown`
 - 安全：`chatgpt_circuit_breaker_status`、`chatgpt_clear_circuit_breaker`、`chatgpt_network_diagnostics`
 - 策略路由：`chatgpt_probe_pro_identity`、`chatgpt_route_new_chat`
 
